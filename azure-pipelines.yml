@@ -1,0 +1,118 @@
+# azure-pipelines.yml
+trigger:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: 'windows-latest'   # sqlcmd is pre-installed on Windows agents
+
+variables:
+  - group: sql-variables       # link your variable group here
+
+stages:
+
+  # ─────────────────────────────────────────
+  # STAGE 1 — Validate SQL Script
+  # ─────────────────────────────────────────
+  - stage: Validate
+    displayName: '🔍 Validate SQL Script'
+    jobs:
+      - job: LintSQL
+        steps:
+          - checkout: self
+
+          - script: |
+              echo "Checking SQL script exists..."
+              if not exist "scripts\create-database.sql" (
+                echo ERROR: SQL script not found!
+                exit 1
+              )
+              echo SQL script found. OK.
+            displayName: 'Check SQL File Exists'
+
+  # ─────────────────────────────────────────
+  # STAGE 2 — Create Database
+  # ─────────────────────────────────────────
+  - stage: CreateDatabase
+    displayName: '🗄️ Create SQL Database'
+    dependsOn: Validate
+    jobs:
+      - job: RunSQL
+        displayName: 'Run SQL Script via sqlcmd'
+        steps:
+          - checkout: self
+
+          - task: PowerShell@2
+            displayName: 'Verify SQL Server Connectivity'
+            inputs:
+              targetType: inline
+              script: |
+                $server = "$(SQL_SERVER)"
+                $user   = "$(SQL_ADMIN_USER)"
+                $pass   = "$(SQL_ADMIN_PASSWORD)"
+
+                Write-Host "Testing connection to $server..."
+                $result = sqlcmd -S $server -U $user -P $pass -Q "SELECT @@VERSION" -l 10
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Error "Cannot connect to SQL Server!"
+                  exit 1
+                }
+                Write-Host "Connection OK."
+
+          - task: PowerShell@2
+            displayName: 'Create Database'
+            inputs:
+              targetType: inline
+              script: |
+                $server   = "$(SQL_SERVER)"
+                $user     = "$(SQL_ADMIN_USER)"
+                $pass     = "$(SQL_ADMIN_PASSWORD)"
+                $dbName   = "$(DB_NAME)"
+                $sqlFile  = "$(Build.SourcesDirectory)\scripts\create-database.sql"
+
+                Write-Host "Creating database: $dbName on $server"
+
+                sqlcmd `
+                  -S $server `
+                  -U $user `
+                  -P $pass `
+                  -i $sqlFile `
+                  -v DatabaseName=$dbName `
+                  -b   # exit with error code on failure
+
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Error "Database creation failed!"
+                  exit 1
+                }
+                Write-Host "✅ Database $dbName created successfully."
+
+  # ─────────────────────────────────────────
+  # STAGE 3 — Verify
+  # ─────────────────────────────────────────
+  - stage: Verify
+    displayName: '✅ Verify Database Exists'
+    dependsOn: CreateDatabase
+    jobs:
+      - job: VerifyDB
+        steps:
+          - task: PowerShell@2
+            displayName: 'Confirm Database is Accessible'
+            inputs:
+              targetType: inline
+              script: |
+                $server = "$(SQL_SERVER)"
+                $user   = "$(SQL_ADMIN_USER)"
+                $pass   = "$(SQL_ADMIN_PASSWORD)"
+                $dbName = "$(DB_NAME)"
+
+                $result = sqlcmd -S $server -U $user -P $pass `
+                  -Q "SELECT name FROM sys.databases WHERE name = '$dbName'" `
+                  -h -1
+
+                if ($result -match $dbName) {
+                  Write-Host "✅ Verified: Database '$dbName' exists."
+                } else {
+                  Write-Error "❌ Database '$dbName' NOT found!"
+                  exit 1
+                }
